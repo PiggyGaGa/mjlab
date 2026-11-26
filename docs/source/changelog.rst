@@ -14,12 +14,32 @@ Fixed
 Changed
 ^^^^^^^
 
+- Reference-ghost drawing now uses forward kinematics and existing body
+  quaternions, avoiding an unnecessary contact/dynamics pass and per-body matrix
+  conversions while preserving the displayed geometry and update cadence.
+
 - Custom MuJoCo release wheel selection and its update helper now target only
   CPython 3.13 on Linux x86_64. Python 3.12 uses the official MuJoCo dependency
   without the custom native 3DGS viewer.
 
 Added
 ^^^^^
+
+- Gaussian Viser scenes offer opt-in dynamic timing capture for queue waits,
+  lock waits, host scene stages and the policy/environment cycle, with raw samples
+  and observed Actual RT saved to a temporary JSON report.
+
+- Gaussian Viser scenes offer an experimental GPU pose-copy batching toggle.
+  Compatible seven-field updates share one blocking host transfer, retaining data,
+  precision and update cadence. Direct copies remain the default for comparison.
+
+- The Viser client build helper optionally reuses interactive Gaussian sort results
+  when all depth inputs are exactly unchanged, preserving splat count, resolution
+  and frame cadence. Client build and dynamic performance validation remain needed.
+
+- Added an explicit static Viser/browser benchmark with user-confirmed readiness,
+  bounded render-response requests and separate server timings. Browser responses
+  are reported as roundtrip latency rather than display FPS or pure upload time.
 
 - Renderer benchmark reports now include installed MuJoCo/MuJoCo-Warp file
   fingerprints. A separate matched-capture comparison checks input provenance and

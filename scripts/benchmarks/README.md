@@ -57,6 +57,11 @@ The standalone 3DGS experiments are separate from the nightly training workflow:
 - `gaussian_build_identity.py` fingerprints installed renderer files for reports.
 - `compare_3dgs_captures.py` checks matched capture inputs/poses before comparing
   RGB and raw depth. It does not decide task quality.
+- `measure_viser_readback.py` compares direct and packed blocking CUDA pose copies
+  with byte-equivalence checks and alternating timing order. It is a synthetic
+  transfer experiment, not browser FPS or end-to-end Actual RT.
+- `measure_viser_3dgs.py` requires a connected browser and measures static PNG
+  response roundtrips and CPU/server stages, not viewport FPS or pure upload time.
 
 See [the Gaussian guide](../../docs/source/sensors/gaussian_splats.rst) for commands,
 capture formats and timing limits. These tools do not require local experiment

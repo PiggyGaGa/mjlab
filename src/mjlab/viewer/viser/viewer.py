@@ -5,6 +5,8 @@ Adapted from an MJX visualizer by Chung Min Kim: https://github.com/chungmin99/
 
 from __future__ import annotations
 
+import json
+import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +35,7 @@ from mjlab.viewer.viser.overlays import (
   ViserTermOverlays,
 )
 from mjlab.viewer.viser.scene import MjlabViserScene
+from mjlab.viewer.viser.timing import ViserTimingSession
 
 
 @dataclass
@@ -85,6 +88,10 @@ class ViserPlayViewer(BaseViewer):
     self._scene_submit_enqueue_last_ms: float = 0.0
     self._scene_update_last_ms: float = 0.0
     self._timing_last_log_time: float = 0.0
+    self._timing_session: ViserTimingSession | None = None
+    self._timing_start_requested = False
+    self._timing_start_context: dict = {}
+    self._timing_deviations: set[str] = set()
     self._external_server = viser_server is not None
     self._server = viser_server or viser.ViserServer(label="mjlab")
 
@@ -204,6 +211,8 @@ class ViserPlayViewer(BaseViewer):
     # Visualization tab (overlay controls: contacts, forces, inertia, etc.).
     with tabs.add_tab("Visualization", icon=viser.Icon.EYE):
       self._scene.create_overlay_gui()
+      if self._scene._gaussian_splat_handles:
+        self._create_timing_gui()
 
     self._term_overlays = ViserTermOverlays(
       self._server,
@@ -274,6 +283,109 @@ class ViserPlayViewer(BaseViewer):
 
       # Populate the dropdown on startup.
       self._actions.append((ViewerAction.FETCH_CHECKPOINT, "refresh"))
+
+  def _create_timing_gui(self) -> None:
+    with self._server.gui.add_folder("3DGS timings"):
+      self._timing_info = self._server.gui.add_markdown(
+        "Record while running, with one foreground browser tab. Keep camera, "
+        "speed and settings unchanged. Timings overlap and include host waits."
+      )
+      self._timing_button = self._server.gui.add_button("Record timings (5s + 30s)")
+
+      @self._timing_button.on_click
+      def _(_) -> None:
+        if self._timing_start_requested or self._timing_session is not None:
+          return
+        self._timing_button.disabled = True
+        self._timing_start_requested = True
+
+  def _timing_context(self) -> dict:
+    splats = self._scene._gaussian_splat_data
+    assert splats is not None
+    return {
+      "frame_rate": 1.0 / self.frame_time,
+      "target_rt": self.target_realtime,
+      "paused": self._is_paused,
+      "env_idx": self._scene.env_idx,
+      "num_envs": self.env.num_envs,
+      "splats": len(splats.position),
+      "batch_readback": self._scene.batch_gpu_readback,
+      "clients": {
+        str(key): {
+          "width": c.camera.image_width,
+          "height": c.camera.image_height,
+          "position": c.camera.position.tolist(),
+          "wxyz": c.camera.wxyz.tolist(),
+          "fov": c.camera.fov,
+        }
+        for key, c in self._server.get_clients().items()
+      },
+    }
+
+  def _poll_timing_profile(self) -> None:
+    if self._timing_start_requested:
+      self._timing_start_requested = False
+      if self._is_paused or len(self._server.get_clients()) != 1:
+        self._timing_info.content = "Run simulation with exactly one browser tab first."
+        self._timing_button.disabled = False
+        return
+      self._timing_start_context = self._timing_context()
+      self._timing_deviations.clear()
+      self._timing_session = ViserTimingSession(time.perf_counter())
+      self._scene.timing_session = self._timing_session
+      self._timing_info.content = "Warming up 5 seconds, then recording 30 seconds..."
+    session = self._timing_session
+    if session is None:
+      return
+    if self._is_paused:
+      self._timing_deviations.add("Paused during session")
+    if self.target_realtime != self._timing_start_context["target_rt"]:
+      self._timing_deviations.add("Target RT changed during session")
+    if len(self._server.get_clients()) != 1:
+      self._timing_deviations.add("Browser client count changed during session")
+    if session.tick(time.perf_counter(), self._step_count):
+      self._finish_timing_profile()
+
+  def _finish_timing_profile(self, *, interrupted: bool = False) -> None:
+    session = self._timing_session
+    if session is None:
+      return
+    report = session.finish(
+      time.perf_counter(), self._step_count, self.env.unwrapped.step_dt
+    )
+    self._timing_session = None
+    self._scene.timing_session = None
+    report.update(
+      status="interrupted" if interrupted else "recorded",
+      start_context=self._timing_start_context,
+      end_context=self._timing_context(),
+      deviations=sorted(self._timing_deviations),
+      last_error=self._last_error,
+    )
+    try:
+      with tempfile.NamedTemporaryFile(
+        mode="w", prefix="mjlab-viser-profile-", suffix=".json", delete=False
+      ) as output:
+        json.dump(report, output, indent=2, allow_nan=False)
+        path = output.name
+      self._timing_info.content = (
+        f"Timings saved to `{path}` (host wall-clock diagnostics)."
+      )
+      print(f"[INFO] Viser timing profile: {path}", flush=True)
+    except (OSError, ValueError) as error:
+      self._timing_info.content = f"Could not save timing profile: {error}"
+    self._timing_button.disabled = False
+
+  @override
+  def _execute_step(self) -> bool:
+    session = self._timing_session
+    if session is None:
+      return super()._execute_step()
+    started = time.perf_counter()
+    try:
+      return super()._execute_step()
+    finally:
+      session.record("obs_policy_env_cycle", started, time.perf_counter())
 
   @override
   def _handle_custom_action(
@@ -431,10 +543,15 @@ class ViserPlayViewer(BaseViewer):
     to the background thread that reads the queues in ``scene.update``.
     """
     t0 = time.perf_counter()
+    session = self._timing_session
     if self._debug_overlays:
       with self._sim_lock:
+        if session is not None:
+          session.record("debug_lock_wait", t0, time.perf_counter())
         self._debug_overlays.queue()
     self._debug_queue_last_ms = (time.perf_counter() - t0) * 1000.0
+    if session is not None:
+      session.record("debug_queue_total", t0, time.perf_counter())
 
   def _submit_scene_update_if_needed(
     self, sim: Simulation, has_pending_updates: bool
@@ -450,13 +567,31 @@ class ViserPlayViewer(BaseViewer):
       self._scene_submit_enqueue_last_ms = 0.0
       return
 
+    session = self._timing_session
+    if session is not None:
+      session.submitted()
+
     def update_scene() -> None:
-      with self._sim_lock:
-        t0 = time.perf_counter()
-        with self._server.atomic():
-          self._scene.update(sim.data)
-          self._server.flush()
-        self._scene_update_last_ms = (time.perf_counter() - t0) * 1000.0
+      worker_started = time.perf_counter() if session is not None else 0.0
+      try:
+        with self._sim_lock:
+          t0 = time.perf_counter()
+          if session is not None:
+            session.record("executor_queue_wait", t_enqueue_start, worker_started)
+            session.record("worker_lock_wait", worker_started, t0)
+          with self._server.atomic():
+            self._scene.update(sim.data)
+            self._server.flush()
+          self._scene_update_last_ms = (time.perf_counter() - t0) * 1000.0
+          if session is not None:
+            session.record("scene_update_total", t0, time.perf_counter())
+      except Exception as error:
+        if session is not None:
+          session.error(repr(error))
+        raise
+      finally:
+        if session is not None:
+          session.completed()
 
     self._threadpool.submit(update_scene)
     self._scene_submit_enqueue_last_ms = (
@@ -522,6 +657,7 @@ class ViserPlayViewer(BaseViewer):
       self._queue_debug_visualizers()
     self._submit_scene_update_if_needed(sim, has_pending_updates)
     self._maybe_log_debug_timings()
+    self._poll_timing_profile()
 
   @override
   def sync_viewer_to_env(self) -> None:
@@ -539,6 +675,7 @@ class ViserPlayViewer(BaseViewer):
   @override
   def close(self) -> None:
     """Close the viewer and cleanup resources."""
+    self._finish_timing_profile(interrupted=True)
     if self._term_overlays:
       self._term_overlays.cleanup()
     if self._camera_overlays:

@@ -346,6 +346,35 @@ Opacity ranking can leave spatial holes and does not guarantee uniform coverage.
 The default remains uncapped. Compare images as well as timing before choosing a
 budget; historical timing results do not describe every future renderer build.
 
+Static browser roundtrip measurements
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Measure a static Viser scene with a connected browser, without policy inference,
+physics stepping or a MuJoCo Warp camera:
+
+.. code-block:: bash
+
+    uv run --no-sync scripts/benchmarks/measure_viser_3dgs.py \
+        --scene-manifest /path/to/manifest.json \
+        --output /tmp/viser-browser.json --width 640 --height 480
+
+Open the printed localhost URL in one tab. Position the camera so the Gaussian
+scene is visible, optionally enter browser/GPU notes, and click
+``Scene visible - Start measurement``. Keep the tab foreground and avoid moving or
+resizing the view during measurement. Four hidden/visible phases retain samples
+and PNG frames using one frozen camera; no browser response means a failed timeout.
+
+The report separates Gaussian CPU normalization, scene compilation, server scene
+construction and browser render-response roundtrips. The latter include scheduling,
+PNG encoding/transport/decoding and are not display FPS or pure GPU time. Manual
+visibility-confirmation latency includes human reaction and is not pure upload
+time. Packed buffer bytes exclude network headers/compression. Hidden Gaussians
+remain resident, so this is not a fresh no-asset baseline. Static server updates
+can be deduplicated and do not represent dynamic robot playback. Inspect the saved
+frames before accepting visibility changes; completion alone is not visual quality
+or GPU acceleration acceptance. These scripts leave play/demo unchanged.
+
+
 Static capture and archive comparison
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1052,6 +1081,71 @@ The equivalent explicit ``play`` command is:
 
 Performance notes
 -----------------
+
+Reference-motion ghosts compute only forward kinematics and reuse the resulting
+body quaternions. This avoids running contacts/dynamics solely for visualization
+and converting each body rotation matrix again. Ghost geometry, poses, colors and
+update cadence are retained; simulation physics still uses its original pipeline.
+
+For dynamic bottleneck diagnosis, use ``Visualization > 3DGS timings > Record
+timings (5s + 30s)`` while the simulation runs with one foreground browser tab.
+Keep the camera, speed, viewport and visualization settings unchanged. After five
+seconds of warmup, the viewer records thirty seconds and prints a report path
+under ``/tmp/mjlab-viser-profile-*.json``; the path also appears in the panel.
+The original update schedule continues throughout recording and afterward.
+
+The JSON includes raw timings for executor queue wait, worker/debug lock waits,
+pose copies, model sync, host scene composition, debug synchronization and the
+observation/policy/environment cycle, plus Actual RT from observed step/time
+endpoints. Stage timings overlap and include host scheduling/synchronization waits;
+they are not additive or pure GPU timings. No extra CUDA synchronization is added.
+Only complete operations within the target window count; pre-session jobs are not
+included in pending counters. Timing capture adds some host overhead, and settings
+are recorded at the endpoints rather than continuously verified. This tool diagnoses
+the existing pipeline; it does not establish browser GPU FPS or a speedup by itself.
+
+Gaussian scenes also expose ``Visualization > 3DGS > Batch GPU pose copies``.
+This experimental option packs compatible seven-field CUDA pose/decor updates
+before one blocking host copy, then restores their original shapes without casting.
+It does not reduce splat count, pixels, environments or update frequency. CPU and
+incompatible inputs and smaller updates retain direct copies. It is off by default
+because GPU packing
+adds overhead and is not guaranteed to help every workload. Packed frame arrays
+retain their own storage for GUI refreshes. No new streams or asynchronous CPU
+access are introduced. Camera sensors, physics and policy inputs are unchanged.
+
+Measure isolated copy overhead and byte equivalence before dynamic A/B runs:
+
+.. code-block:: bash
+
+    uv run scripts/benchmarks/measure_viser_readback.py \
+        --output /tmp/viser-readback.json
+
+This CUDA-only synthetic benchmark alternates direct/packed order and reports raw
+timings for 1/16/256 worlds with two or seven arrays. Packing kernels, allocations,
+copies and NumPy-view reconstruction are included. It measures neither Actual RT
+nor browser rendering; compare steady-state Actual RT with the toggle off/on using
+the same scene, policy, viewport and camera motion. RTX 3060 synthetic measurements
+found packing slower for two fields and faster for seven fields, saving only about
+0.017--0.021 ms per seven-field update. Dynamic Actual RT validation remains pending.
+
+For unchanged splat count, resolution and frame cadence, an optional client patch
+avoids repeating interactive Gaussian sorting when the exact depth inputs are
+unchanged, even if the screen-plane transform moved. Check compatibility first:
+
+.. code-block:: bash
+
+    uv run scripts/tools/build_viser_transparency.py \
+        --reuse-identical-splat-sorts --check
+
+Build/install with the same command without ``--check`` (requires Node.js >=24
+and npm). It retains the existing transparent-mesh fix and saves the previous
+browser bundle as ``index.before-sort-reuse.html`` before replacing it. Restart
+Viser and reload the browser after installation. Restore that backup to
+``index.html`` in the installed Viser client's ``build`` directory to revert.
+This version-sensitive patch has not yet undergone a frontend build or dynamic
+performance validation. Depth-direction/offset changes still trigger sorting;
+Actual RT improvements depend on workload and require matched dynamic runs.
 
 Use Viser's ``Target RT`` and ``Actual RT`` values to distinguish requested speed
 from achieved simulation speed. Startup includes PLY parsing, transfer to the

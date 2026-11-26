@@ -17,7 +17,7 @@
 | P6 | YAM Vision → G1 视觉训练适配 | **完成（工程接口与 P7-ready 验收范围）** | 视觉收益、多种子消融和更大规模训练转入 P7/P10/P11 |
 | P7 | 3DGS 安全感知速度跟踪 | 规则深度安全层及 36 组场景验证完成，按当前范围收口 | 学习式感知安全层（另行开展） |
 | P8 | 自动碰撞生成 | **完成，按用户决定收口** | 地板拼接、独立语义准确率与安全保证作为已知限制，不再追加修补 |
-| P10 | 性能与发布 | **进行中：功能收尾与完整CPU测试完成** | GPU全套、Viser正式覆盖及剩余性能验收 |
+| P10 | 性能与发布 | **进行中：功能收尾与CPU/GPU全套通过** | Viser正式覆盖及剩余性能/发布验收 |
 | P11 | 论文实验与写作 | 持续进行 | 基线、消融和论文草稿 |
 
 “基础完成”表示核心链路已经实现，但扩展能力和最终验收仍存在
@@ -182,7 +182,8 @@ Gaussian on/off 匹配对照及八组 splat 预算扫描均已完成审计。5�
 三轮复测已完成，Actual RT中位数约1.03；新版Warp优化尚未安装验收。后续扩展
 吞吐矩阵及完整测试，保持两条性能路径的证据区分，不继续推动裁点。
 2026-11-26功能收尾已完成完整CPU套件（1401通过、13项CUDA条件skip）、
-make check和文档检查；GPU全套与尚未覆盖的正式性能范围仍待验收。
+make check和文档检查；随后GPU全套1414通过、无跳过，完整测试已验收。
+尚未覆盖的Viser等正式性能范围及发布步骤仍开放。
 原有模型的额外可见
 柱体在两组实验副本中保持一致，
 不得悄悄改变场景来宣称碰撞生成收益；原始 P7/P8 资产保持不变。P6 复用
@@ -425,9 +426,13 @@ CameraSensor、标准化 depth、二维 observation group、Spatial-Softmax CNN
 
 ### H. 当前验证证据
 
+- [x] 2026-11-26 GPU全套1414 passed、0 skipped/failed/errors，17 warnings；
+  JUnit与CPU的1414个test ID完全相同，13项原CUDA条件skip均通过。证据见
+  `validation/p10-closeout-2026-11-26.md`，P10正式性能/发布范围仍未整体完成。
 - [x] 2026-11-26 功能收尾完整CPU套件1401 passed、13 CUDA-gated skipped，
-  0失败；make check通过，docs成功（1条在线引用索引warning）。13项GPU验收
-  和正式Viser等性能范围仍开放，见 `validation/p10-closeout-2026-11-26.md`。
+  0失败；make check通过，docs成功（1条在线引用索引warning）。13项GPU用例
+  随后已补齐，正式Viser等性能范围仍开放，见
+  `validation/p10-closeout-2026-11-26.md`。
 - [x] 2026-11-26 native-retest-C6pmr45y 三轮通过，六次renderer ready/overflow=0，
   前后构建及输入hash一致；reference/automatic的Actual RT中位数为1.02978/
   1.02834，略高于实时。此为完整策略/物理/viewer负载，不是显示FPS或Warp相机
@@ -1394,10 +1399,11 @@ box 合并和 collision-only MJCF 导出。下列项目按“可配置、跨场�
   感知含 BVH/相机处理，不作为纯渲染或可相加分解。Gaussian on/off 匹配对照
   八组亦已核验通过；splat/world 扩展预算和 Viser 等覆盖仍待完成。
 - [x] 2026-10-25 运行 `make check` 通过。
-- [ ] 完成完整测试验收，包括经明确配置的 slow/real-asset 测试。
+- [x] 完成完整测试验收，包括经明确配置的 slow/real-asset 测试。
   2026-11-26 完整CPU `make test` 已通过：1401 passed、13 skipped、0 failed，
-  slow/真实PLY测试已执行，13项CUDA条件skip不计作通过。桌面GPU全套命令已准备，
-  待用户运行后审计，见 [收尾记录](validation/p10-closeout-2026-11-26.md)。
+  slow/真实PLY测试已执行；用户随后完成GPU全套1414 passed、0 skipped/failed，
+  13项CUDA条件skip均补齐。已核对日志/JUnit，17条warning来源如实记录，见
+  [收尾记录](validation/p10-closeout-2026-11-26.md)。
 - [x] 运行 `make docs`。
 - [x] 2026-11-26 核查当前3DGS改动及与main/初始工作树的边界，保留已有工作，
   本轮仅修复测试发现/断言和文档，不修改共享运行时、play/demo或场景资产。
@@ -1440,6 +1446,57 @@ box 合并和 collision-only MJCF 导出。下列项目按“可配置、跨场�
 4. 基础视觉运动闭环成立后扩展到单台阶、楼梯、复杂地形与接触敏感实验。
 
 ## 14. 更新记录
+
+- 2026-11-26：审计动态profile-lncnu5sv：Actual RT 0.97248，排队/锁等待
+  很小、最多1任务在途，无错误；调试同步中位5.691ms。针对影子机器人仅需
+  刚体姿态的路径，改用mj_kinematics并复用xquat，避免完整动力学和逐刚体
+  矩阵转换；49项CPU回归通过、1项CUDA skip。G1热缓存CPU影子同步对照
+  2.153→0.303ms，位置/旋转等价；这是独立组件结果，动态收益仍待复测。
+
+- 2026-11-26：准备动态Viser分段计时，以确认Actual RT主瓶颈；面板按需采集
+  排队、锁等待、readback、模型同步、场景组装及策略/环境周期，保存原始样本
+  和Actual RT。保留数量/分辨率/FPS及原调度，不增加GPU强制同步；48项CPU
+  回归通过，1项CUDA用例skip，用户动态实测待补，见
+  `validation/p10-viser-optimization-2026-11-26.md`。
+
+- 2026-11-26：审计RTX3060 readback实测 `viser-readback-toaNisXF`，源码hash、
+  6组各100对样本中位数及逐字节一致检查通过，GPU定向测试7通过。两字段
+  打包反而慢，七字段仅节省约17–21微秒；仅在用户开启且七字段时尝试打包，
+  其它路径保留直接复制，不宣称解决Actual RT主瓶颈，动态收益仍待验证。
+  详见 `validation/p10-viser-optimization-2026-11-26.md`。
+
+- 2026-11-26：继续保持数量/分辨率/FPS的Viser优化，准备可切换批量GPU姿态
+  readback，将兼容数组打包后一次阻塞复制；保留原逐字段复制默认值供A/B。
+  43项CPU回归通过、1项CUDA用例待GPU执行，已检查位模式/缓存生命周期和
+  无CUDA时明确失败的路径。对照工具已准备，GPU/动态收益待实测，见
+  `validation/p10-viser-optimization-2026-11-26.md`。
+
+- 2026-11-26：按用户约束保持高斯数量、分辨率和FPS，撤回显示数量控制和
+  队列跳过更新方案。准备严格比较排序Z行输入的Viser客户端可选补丁，避免
+  相同输入的重复全量排序；保留原始play/demo/viewer及传感器/物理输入。
+  32项定向CPU测试、7种实际JS条件检查及make check通过，兼容性检查通过。
+  尚未构建安装客户端或验证动态收益，见
+  `validation/p10-viser-optimization-2026-11-26.md`。
+
+- 2026-11-26：审计Viser静态浏览器实测 `viser-browser-hdpWTDqW`，四阶段
+  共40个有效PNG响应，输入/源码/图像hash与中位数复核通过。隐藏中位数
+  117.437/117.203ms，显示151.407/152.263ms；两组增量33.970/35.060ms。
+  已检查对照图中的房间显隐，记录长尾请求及浏览器GPU信息unknown限制。
+  静态协议验收通过，动态play、纯上传及GPU帧时间仍开放，不能按FPS解读。
+  详见 `validation/p10-viser-browser-2026-11-26.md`。
+
+- 2026-11-26：实现独立Viser/浏览器静态测量入口，复用现有scene/Gaussian/viewer
+  接口，分开CPU归一化/编译、服务端打包和真实浏览器PNG往返。人工确认可见后
+  做hidden/visible/off/on固定视角对照，设置响应超时并保存图片。不将请求往返
+  当FPS、人工确认延迟当纯上传时间；GPU浏览器实机验收及动态play覆盖待完成。
+  30项定向CPU测试、make check及文档构建通过；真实CPU场景初始化与无浏览器
+  超时退出验证通过，未计作浏览器验收。详见
+  `validation/p10-viser-browser-2026-11-26.md`。
+
+- 2026-11-26：审计 p10-closeout-gpu-cxXdLbLD 完整GPU结果，1414通过、无
+  skip/failure/error；与CPU case集合一致，13个GPU专属用例均通过。17条warning
+  为Torch JIT弃用和Warp cast overflow，未全局压制。完整测试项标记完成，
+  正式Viser等性能覆盖与发布仍开放，P10整体未标完；本次仅更新证据/状态。
 
 - 2026-11-26：完成P10功能审查与完整CPU make test，1401通过/13 CUDA skip/
   0失败；用既有env接口显式配置真实PLY、允许W&B离线IPC，无测试删减。修正

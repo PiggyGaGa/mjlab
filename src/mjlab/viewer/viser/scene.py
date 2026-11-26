@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -34,7 +35,9 @@ from mjlab.viewer.model_sync import (
   disable_model_sameframe_shortcuts,
   sync_model_fields,
 )
+from mjlab.viewer.viser.readback import readback_arrays
 from mjlab.viewer.viser.simple_mesh import SimpleMeshServer
+from mjlab.viewer.viser.timing import ViserTimingSession
 
 _Z_AXIS = np.array([0.0, 0.0, 1.0])
 _IDENTITY_QUAT = np.array([1.0, 0.0, 0.0, 0.0])
@@ -269,6 +272,8 @@ class MjlabViserScene(ViserMujocoScene, DebugVisualizer):
       self._sync_visibilities()
 
     self._gaussian_splat_data = gaussian_splats
+    self.timing_session: ViserTimingSession | None = None
+    self.batch_gpu_readback = False
     self._gaussian_splat_handles: list[viser.GaussianSplatHandle] = []
     if gaussian_splats is not None:
       covariances = gaussian_splat_covariances(gaussian_splats)
@@ -376,30 +381,32 @@ class MjlabViserScene(ViserMujocoScene, DebugVisualizer):
     Converts warp GPU tensors to numpy arrays and delegates to
     ``update_from_arrays``.
     """
-    body_xpos = wp_data.xpos.cpu().numpy()
-    body_xmat = wp_data.xmat.cpu().numpy()
+    arrays = {"body_xpos": wp_data.xpos, "body_xmat": wp_data.xmat}
     if self.mj_model.nmocap > 0:
-      mocap_pos = wp_data.mocap_pos.cpu().numpy()
-      mocap_quat = wp_data.mocap_quat.cpu().numpy()
-    else:
-      mocap_pos = None
-      mocap_quat = None
+      arrays["mocap_pos"] = wp_data.mocap_pos
+      arrays["mocap_quat"] = wp_data.mocap_quat
 
-    kwargs: dict[str, np.ndarray] = {}
     if self._any_decor_visible():
-      kwargs["qpos"] = wp_data.qpos.cpu().numpy()
-      kwargs["qvel"] = wp_data.qvel.cpu().numpy()
+      arrays["qpos"] = wp_data.qpos
+      arrays["qvel"] = wp_data.qvel
       if self.mj_model.nu > 0:
-        kwargs["ctrl"] = wp_data.ctrl.cpu().numpy()
+        arrays["ctrl"] = wp_data.ctrl
 
-    self.update_from_arrays(
-      body_xpos,
-      body_xmat,
-      mocap_pos,
-      mocap_quat,
-      env_idx,
-      **kwargs,
+    session = self.timing_session
+    started = time.perf_counter() if session is not None else 0.0
+    host_arrays = readback_arrays(
+      arrays,
+      # Measured packing regressions for two fields; only the tested seven-field
+      # decor path benefits so far. Keep other shapes of update conservative.
+      batch_cuda=(
+        self.batch_gpu_readback
+        and self._gaussian_splat_data is not None
+        and len(arrays) == 7
+      ),
     )
+    if session is not None:
+      session.record("pose_readback", started, time.perf_counter())
+    self.update_from_arrays(**host_arrays, env_idx=env_idx)
 
   @override
   def update_from_arrays(
@@ -416,7 +423,13 @@ class MjlabViserScene(ViserMujocoScene, DebugVisualizer):
     """Update scene and sync debug visualizations."""
     if env_idx is None:
       env_idx = self.env_idx
+    session = self.timing_session
+    started = time.perf_counter() if session is not None else 0.0
     self._sync_model_fields(env_idx)
+    if session is not None:
+      finished = time.perf_counter()
+      session.record("model_sync", started, finished)
+      started = finished
     super().update_from_arrays(
       body_xpos,
       body_xmat,
@@ -427,8 +440,14 @@ class MjlabViserScene(ViserMujocoScene, DebugVisualizer):
       qvel=qvel,
       ctrl=ctrl,
     )
+    if session is not None:
+      finished = time.perf_counter()
+      session.record("host_scene_compose", started, finished)
+      started = finished
     self._sync_gaussian_splats(env_idx, self._scene_offset)
     self._sync_debug_visualizations(self._scene_offset)
+    if session is not None:
+      session.record("splat_debug_sync", started, time.perf_counter())
 
   @override
   def update_from_mjdata(self, mj_data: mujoco.MjData) -> None:
@@ -864,6 +883,18 @@ class MjlabViserScene(ViserMujocoScene, DebugVisualizer):
     """Add standard overlays and a named collision visibility control."""
     super().create_overlay_gui()
 
+    if self._gaussian_splat_data is not None:
+      with self.server.gui.add_folder("3DGS"):
+        batch = self.server.gui.add_checkbox(
+          "Batch GPU pose copies",
+          initial_value=self.batch_gpu_readback,
+          hint="Experimental: batch seven-field updates; smaller updates stay direct.",
+        )
+
+        @batch.on_update
+        def _(event) -> None:
+          self.batch_gpu_readback = event.target.value
+
     with self.server.gui.add_folder("Collision"):
       self._collision_visibility_checkbox = self.server.gui.add_checkbox(
         "Enabled",
@@ -1281,7 +1312,8 @@ class MjlabViserScene(ViserMujocoScene, DebugVisualizer):
       model_id = id(model)
       alpha_by_model[model_id] = alpha
 
-      # Forward kinematics on the visualization-only MjData.
+      # Ghosts consume body poses only: skip contacts/dynamics and reuse the
+      # quaternions already produced by forward kinematics.
       self._viz_data.qpos[:] = qpos
       if mocap_pos is not None and model.nmocap > 0:
         if mocap_pos.ndim == 1:
@@ -1293,7 +1325,7 @@ class MjlabViserScene(ViserMujocoScene, DebugVisualizer):
           self._viz_data.mocap_quat[0] = mocap_quat
         else:
           self._viz_data.mocap_quat[:] = mocap_quat
-      mujoco.mj_forward(model, self._viz_data)
+      mujoco.mj_kinematics(model, self._viz_data)
 
       # Group visible ghost geoms by body.
       body_geoms: dict[int, list[int]] = {}
@@ -1310,7 +1342,7 @@ class MjlabViserScene(ViserMujocoScene, DebugVisualizer):
         body_data.setdefault(key, []).append(
           (
             (self._viz_data.xpos[bid] + self._scene_offset).copy(),
-            vtf.SO3.from_matrix(self._viz_data.xmat[bid].reshape(3, 3)).wxyz.copy(),
+            self._viz_data.xquat[bid].copy(),
             (model.geom_rgba[bid_geom_ids[0]][:3] * 255).astype(np.uint8),
           )
         )

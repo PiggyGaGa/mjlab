@@ -15,11 +15,12 @@ from torch import Tensor
 from torch.optim import AdamW
 from torch.utils.data import DataLoader, Dataset, Subset
 
-from mjlab.tasks.velocity.config.g1.safe_velocity_student import (
+from mjlab.tasks.depth_vision.student import (
   SAFE_VELOCITY_STUDENT_MODEL_VERSION,
   SafeVelocityStudentLossCfg,
   SafeVelocityVisionDataset,
   SafeVelocityVisionStudent,
+  augment_recent_frame_dropout,
   decode_safe_velocity_student,
   safe_velocity_student_loss,
 )
@@ -54,6 +55,7 @@ def _run_epoch(
   loss_cfg: SafeVelocityStudentLossCfg,
   device: torch.device,
   optimizer: AdamW | None,
+  recent_frame_dropout_prob: float = 0.0,
 ) -> dict[str, float]:
   training = optimizer is not None
   model.train(training)
@@ -78,6 +80,8 @@ def _run_epoch(
       camera = batch["camera"].to(device, non_blocking=True)
       command = batch["nominal_command"].to(device, non_blocking=True)
       labels = batch["teacher_labels"].to(device, non_blocking=True)
+      if training:
+        camera = augment_recent_frame_dropout(camera, recent_frame_dropout_prob)
       logits = model(camera, command)
       losses = safe_velocity_student_loss(logits, labels, loss_cfg)
 
@@ -123,6 +127,7 @@ def _save_checkpoint(
   loss_cfg: SafeVelocityStudentLossCfg,
   history_length: int,
   datasets: dict[str, list[str]],
+  recent_frame_dropout_prob: float = 0.0,
 ) -> None:
   temporary_path = path.with_suffix(path.suffix + ".tmp")
   torch.save(
@@ -134,6 +139,10 @@ def _save_checkpoint(
       "history_length": history_length,
       "loss_config": asdict(loss_cfg),
       "datasets": datasets,
+      "training_augmentation": {
+        "recent_frame_dropout_prob": recent_frame_dropout_prob,
+        "max_missing_recent_frames": 2,
+      },
     },
     temporary_path,
   )
@@ -146,6 +155,11 @@ def _parse_args() -> argparse.Namespace:
   parser.add_argument("--validation-dataset", type=Path, action="append", required=True)
   parser.add_argument("--test-dataset", type=Path, action="append", default=[])
   parser.add_argument("--output-dir", type=Path, required=True)
+  parser.add_argument(
+    "--require-visual-isolation",
+    action="store_true",
+    help="Reject unknown/collision-assisted visual inputs and invalid labels",
+  )
   parser.add_argument("--epochs", type=int, default=50)
   parser.add_argument("--batch-size", type=int, default=64)
   parser.add_argument("--learning-rate", type=float, default=3e-4)
@@ -153,6 +167,12 @@ def _parse_args() -> argparse.Namespace:
   parser.add_argument("--unsafe-alpha-weight", type=float, default=4.0)
   parser.add_argument("--stop-positive-weight", type=float, default=None)
   parser.add_argument("--seed", type=int, default=0)
+  parser.add_argument(
+    "--recent-frame-dropout-prob",
+    type=float,
+    default=0.0,
+    help="Training-only probability of masking the latest one/two camera frames",
+  )
   parser.add_argument("--device", type=str, default=None)
   args = parser.parse_args()
   if args.epochs < 1 or args.batch_size < 1:
@@ -163,6 +183,8 @@ def _parse_args() -> argparse.Namespace:
     parser.error("--unsafe-alpha-weight must be at least 1")
   if args.stop_positive_weight is not None and args.stop_positive_weight <= 0:
     parser.error("--stop-positive-weight must be positive")
+  if not 0 <= args.recent_frame_dropout_prob <= 1:
+    parser.error("--recent-frame-dropout-prob must be finite in [0, 1]")
   return args
 
 
@@ -177,13 +199,21 @@ def main() -> None:
   )
 
   train_dataset = SafeVelocityVisionDataset(
-    args.train_dataset, allowed_splits=frozenset({"train"})
+    args.train_dataset,
+    allowed_splits=frozenset({"train"}),
+    require_visual_isolation=args.require_visual_isolation,
   )
   validation_dataset = SafeVelocityVisionDataset(
-    args.validation_dataset, allowed_splits=frozenset({"validation"})
+    args.validation_dataset,
+    allowed_splits=frozenset({"validation"}),
+    require_visual_isolation=args.require_visual_isolation,
   )
   test_dataset = (
-    SafeVelocityVisionDataset(args.test_dataset, allowed_splits=frozenset({"test"}))
+    SafeVelocityVisionDataset(
+      args.test_dataset,
+      allowed_splits=frozenset({"test"}),
+      require_visual_isolation=args.require_visual_isolation,
+    )
     if args.test_dataset
     else None
   )
@@ -215,6 +245,7 @@ def main() -> None:
     "test": [str(path.resolve()) for path in args.test_dataset],
   }
   run_config: dict[str, Any] = {
+    "require_visual_isolation": args.require_visual_isolation,
     "seed": args.seed,
     "device": str(device),
     "epochs": args.epochs,
@@ -224,6 +255,10 @@ def main() -> None:
     "history_length": history_length,
     "model_version": SAFE_VELOCITY_STUDENT_MODEL_VERSION,
     "loss_config": asdict(loss_cfg),
+    "training_augmentation": {
+      "recent_frame_dropout_prob": args.recent_frame_dropout_prob,
+      "max_missing_recent_frames": 2,
+    },
     "datasets": datasets,
     "samples": {
       "train": len(train_dataset),
@@ -251,7 +286,12 @@ def main() -> None:
   best_validation_loss = float("inf")
   for epoch in range(1, args.epochs + 1):
     train_metrics = _run_epoch(
-      model, train_loader, loss_cfg, device, optimizer=optimizer
+      model,
+      train_loader,
+      loss_cfg,
+      device,
+      optimizer=optimizer,
+      recent_frame_dropout_prob=args.recent_frame_dropout_prob,
     )
     validation_metrics = _run_epoch(
       model, validation_loader, loss_cfg, device, optimizer=None
@@ -273,6 +313,7 @@ def main() -> None:
       loss_cfg=loss_cfg,
       history_length=history_length,
       datasets=datasets,
+      recent_frame_dropout_prob=args.recent_frame_dropout_prob,
     )
     if validation_metrics["loss"] < best_validation_loss:
       best_validation_loss = validation_metrics["loss"]
@@ -284,6 +325,7 @@ def main() -> None:
         loss_cfg=loss_cfg,
         history_length=history_length,
         datasets=datasets,
+        recent_frame_dropout_prob=args.recent_frame_dropout_prob,
       )
     print(
       f"epoch={epoch}/{args.epochs} "

@@ -25,6 +25,11 @@ from mjlab.entity import Entity
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.envs import mdp as envs_mdp
 from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
+from mjlab.tasks.depth_vision.config.g1.sampling import (
+  SafeVelocitySpawnSamplingCfg,
+  SafeVelocitySpawnValidator,
+  accept_randomized_spawn,
+)
 from mjlab.tasks.registry import load_rl_cfg
 from mjlab.tasks.velocity.config.g1.safe_velocity import (
   SAFE_VELOCITY_VISION_DATA_TASK_ID,
@@ -109,6 +114,36 @@ def _termination_names(env: ManagerBasedRlEnv) -> tuple[str, ...]:
   return names
 
 
+def _configure_spawn_sampling(
+  args: argparse.Namespace, cfg: Any, split: str
+) -> SafeVelocitySpawnSamplingCfg | None:
+  if not getattr(args, "randomize_spawn", False):
+    return None
+  if split != "train" or args.num_envs != 1 or not args.stop_on_first_termination:
+    raise ValueError(
+      "Randomized collection requires train split, num-envs=1 and "
+      "--stop-on-first-termination"
+    )
+  sampling = SafeVelocitySpawnSamplingCfg(
+    x_range=tuple(args.spawn_x_range),
+    y_range=tuple(args.spawn_y_range),
+    yaw_range_deg=tuple(args.spawn_yaw_range_deg),
+    max_attempts=args.spawn_max_attempts,
+  )
+  cfg.events["reset_base"].params["pose_range"] = sampling.pose_range
+  return sampling
+
+
+def _accept_randomized_spawn(
+  env: ManagerBasedRlEnv,
+  sampling: SafeVelocitySpawnSamplingCfg,
+  allowed_region_xy: tuple[float, float, float, float],
+) -> dict[str, Any]:
+  return accept_randomized_spawn(
+    env, sampling, allowed_region_xy, validator_factory=SafeVelocitySpawnValidator
+  )
+
+
 def _sample_batch(
   env: ManagerBasedRlEnv,
   observations: Any,
@@ -190,7 +225,11 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
   _configure_rollout_command(env_cfg, args.rollout_command)
   env_cfg.scene.num_envs = args.num_envs
   env_cfg.seed = args.seed
+  stop_on_first_termination = getattr(args, "stop_on_first_termination", False)
+  if stop_on_first_termination:
+    env_cfg.auto_reset = False
   _fix_scenario_command(env_cfg, scenario.nominal_command)
+  spawn_cfg = _configure_spawn_sampling(args, env_cfg, scenario.split)
   agent_cfg = load_rl_cfg(SAFE_VELOCITY_VISION_DATA_TASK_ID)
   device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -203,6 +242,10 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
   termination_counts: dict[str, int] = {}
   buffer: dict[str, list[torch.Tensor]] = defaultdict(list)
   buffered_samples = 0
+  stop_reason = "requested_steps"
+  executed_control_steps = 0
+  terminal_transition: dict[str, Any] | None = None
+  spawn_record = None
   try:
     if not args.legacy_shared_render_context:
       context = env.scene.sensor_context
@@ -215,6 +258,10 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
           f"Camera BVH contains non-visual geom groups: {sorted(actual_groups)}"
         )
     wrapped = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+    if spawn_cfg is not None:
+      spawn_record = _accept_randomized_spawn(
+        env, spawn_cfg, scenario.allowed_region_xy
+      )
     runner = MjlabOnPolicyRunner(wrapped, asdict(agent_cfg), device=device)
     runner.load(
       str(checkpoint),
@@ -231,7 +278,18 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     with torch.inference_mode():
       for _ in range(args.steps):
         batch = _sample_batch(env, observations, reset_mask, args.rollout_command)
+        if spawn_cfg is not None:
+          robot = env.scene["robot"]
+          batch["root_pose_w"] = (
+            torch.cat((robot.data.root_link_pos_w, robot.data.root_link_quat_w), dim=-1)
+            .detach()
+            .cpu()
+            .clone()
+          )
         completed_steps += 1
+        if spawn_cfg is not None and completed_steps == 1:
+          assert spawn_record is not None
+          spawn_record["initial_teacher_labels"] = batch["teacher_labels"][0].tolist()
         for name, value in batch.items():
           buffer[name].append(value)
         batch_size = int(batch["camera"].shape[0])
@@ -251,11 +309,42 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
           args.stop_after_stop_samples is not None
           and stop_samples >= args.stop_after_stop_samples
         ):
+          stop_reason = "stop_sample_target"
           break
 
         actions = policy(observations)
         observations, _, dones, _ = wrapped.step(actions)
+        executed_control_steps += 1
         reset_mask = dones.bool()
+        if stop_on_first_termination and bool(reset_mask.any().item()):
+          # No next sample is taken: observations here belong to the terminal
+          # state, not a new episode. Retain transition causes separately.
+          flags = _termination_flags(env).detach().cpu()
+          for index, name in enumerate(termination_names):
+            termination_counts[name] += int(flags[:, index].sum().item())
+          terminal_transition = {
+            "dones": reset_mask.detach().cpu().tolist(),
+            "termination": flags.tolist(),
+          }
+          stop_reason = "first_termination"
+          break
+        if spawn_cfg is not None:
+          position = env.scene["robot"].data.root_link_pos_w[0]
+          if not bool(torch.isfinite(position).all().item()):
+            raise RuntimeError("Nonfinite root position during randomized collection")
+          x0, x1, y0, y1 = scenario.allowed_region_xy
+          if not bool(
+            (
+              (position[0] >= x0)
+              & (position[0] <= x1)
+              & (position[1] >= y0)
+              & (position[1] <= y1)
+            ).item()
+          ):
+            stop_reason = "outside_allowed_region"
+            assert spawn_record is not None
+            spawn_record["boundary_exit_position_w"] = position.detach().cpu().tolist()
+            break
 
     if buffered_samples:
       path, sample_count = _flush_chunk(output_dir, len(chunks), buffer)
@@ -286,6 +375,18 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     "device": device,
     "num_envs": args.num_envs,
     "steps": completed_steps,
+    "executed_control_steps": executed_control_steps,
+    "stop_on_first_termination": stop_on_first_termination,
+    "spawn_sampling": spawn_record,
+    "auto_reset": env_cfg.auto_reset,
+    "stop_reason": stop_reason,
+    "terminal_transition": terminal_transition,
+    "sample_timing": (
+      "pre_action; final terminal transition excluded from chunks"
+      if stop_on_first_termination
+      else "pre_action; reset rows may carry prior-step termination flags"
+    ),
+    "collection_script_sha256": _checkpoint_sha256(Path(__file__)),
     "requested_steps": args.steps,
     "stop_sample_target": args.stop_after_stop_samples,
     "rollout_command": args.rollout_command,
@@ -329,6 +430,18 @@ def _parse_args() -> argparse.Namespace:
   parser.add_argument("--num-envs", type=int, default=1)
   parser.add_argument("--steps", type=int, default=1000)
   parser.add_argument("--chunk-size", type=int, default=1024)
+  parser.add_argument("--randomize-spawn", action="store_true")
+  parser.add_argument("--spawn-x-range", type=float, nargs=2, default=(-0.6, 0.6))
+  parser.add_argument("--spawn-y-range", type=float, nargs=2, default=(-0.4, 0.4))
+  parser.add_argument(
+    "--spawn-yaw-range-deg", type=float, nargs=2, default=(-60.0, 60.0)
+  )
+  parser.add_argument("--spawn-max-attempts", type=int, default=32)
+  parser.add_argument(
+    "--stop-on-first-termination",
+    action="store_true",
+    help="Disable auto reset and stop before sampling a second episode in any world",
+  )
   parser.add_argument(
     "--stop-after-stop-samples",
     type=int,

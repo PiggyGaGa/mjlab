@@ -2,6 +2,11 @@
 
 项目总体进度、已完成证据和后续执行顺序见 `mjlab-3dgs-todo.md`。
 
+后续复现候选登记在 [research 索引](../research/README.md)。2026-11-28
+用户指定收录 [Microduck Obstacle Avoidance](../research/microduck-obstacle-avoidance.md)，
+用于后续考虑冻结行走策略与学习式避障/速度修正的复现；当前仅登记与来源核验，
+没有安装、训练或迁移验收结论。
+
 ## 1. 文档目的
 
 本文档定义 mjlab 3DGS 仿真训练项目的前期调研范围、研究问题、检索方法、

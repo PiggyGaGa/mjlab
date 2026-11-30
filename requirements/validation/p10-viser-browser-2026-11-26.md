@@ -1,7 +1,8 @@
 # P10 static Viser/browser protocol
 
 Date: 2026-11-26. Status: static desktop protocol executed and audited successfully;
-broader Viser performance acceptance remains open.
+Viser optimization closed at the user's request within the current scope.
+Unmeasured extensions below are deferred; broader P10 acceptance remains open.
 
 This adds a dedicated static, single-world browser experiment using the existing
 manifest loader, normalized Gaussian loader, Scene compiler and MjlabViserScene.
@@ -54,9 +55,10 @@ inspection to confirm visible/hidden states. Failed or disconnected clients are
 reported; partial timings survive in the failed report. CPU/server stages do not
 represent cold disk access, because provenance hashing warms file caches.
 
-Remaining gates include dynamic Viser/play throughput,
+Deferred follow-ups after scope closure include extended dynamic Viser/play throughput,
 browser upload-complete instrumentation and genuine browser/GPU frame timing.
-Do not close those scopes using these response-latency measurements.
+Those quantities were not established by these response-latency measurements;
+they no longer block the user's current Viser optimization scope.
 
 Local apartment launcher:
 

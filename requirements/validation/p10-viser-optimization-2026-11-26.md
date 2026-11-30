@@ -1,5 +1,13 @@
 # P10 Viser compute reduction
 
+Scope closure (2026-11-26): the user explicitly marked Viser optimization complete.
+The implemented work and existing evidence are accepted for the current scope.
+No new measurement was supplied at closure: the post-ghost dynamic comparison,
+optional frontend build and pure browser upload/GPU timings remain unverified,
+deferred enhancements rather than blockers. Pending statements below describe
+those evidence limits; they do not reopen the closed optimization task. P10 as a
+whole remains open, with training throughput/resource limits next.
+
 Dynamic run audit: `/tmp/mjlab-viser-profile-lncnu5sv.json` recorded 1,459 steps
 over 30.005736 seconds, Actual RT 0.972481 at target 1.0. One world, 659,010 splats,
 60 Hz target viewer loop, 1862x932 viewport, batch copies off; start/end contexts
@@ -106,8 +114,8 @@ update/GUI hooks because upstream mjviser has no grouped readback interface.
 The helper is isolated in `src/mjlab/viewer/viser/readback.py`; only the Viser
 scene adapter changes, not BaseViewer, native viewer, play/demo or simulator code.
 
-Status: conservative browser sort-reuse patch prepared; CPU validation passed,
-client build and dynamic browser performance acceptance pending.
+Evidence status: conservative browser sort-reuse patch prepared and CPU checks
+passed; client build and extended dynamic acceptance are deferred at scope closure.
 
 Scope: optimize redundant work with unchanged Gaussian count, resolution and FPS.
 The initially attempted display-budget controls and queue-skipping changes were

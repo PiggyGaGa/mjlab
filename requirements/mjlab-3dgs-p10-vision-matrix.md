@@ -1,5 +1,20 @@
 # P10 initial GPU vision-pipeline calibration
 
+Next task after Viser scope closure (2026-11-26): establish steady-state training
+throughput and a practical GPU memory/world-count envelope using the full asset
+and current installed runtime. Keep asset quality fixed; vary world count first
+at a fixed camera resolution. Record sensing, environment steps, PPO update costs,
+peak GPU memory and failures, with warmup and repeated measurements. Existing
+short calibration runs are useful baselines, not resource-limit acceptance.
+This is planned work; no new matrix has run. Do not automatically upgrade
+MuJoCo/Warp, reopen P7/P8 or change shared play/demo to implement it.
+
+User steering subsequently narrows this next step to the main safe-velocity task:
+first measure frozen-locomotion plus depth safety-gate closed-loop sampling, with
+task diagnostics, rather than a generic untrained PPO workload. See
+[task-specific resource protocol](mjlab-3dgs-p10-safe-velocity-throughput.md).
+Actual optimizer/training memory acceptance remains separate future work.
+
 Prepared and audited: 2026-11-25. Status: all four pipeline checks passed.
 
 ## Purpose and reuse

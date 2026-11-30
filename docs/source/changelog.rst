@@ -8,6 +8,9 @@ Upcoming version (not yet released)
 Fixed
 ^^^^^
 
+- Fixed randomized safety-data spawn validation copying CUDA state to CPU before
+  conversion to NumPy for collision checks.
+
 - Default pytest discovery now targets the repository's ``tests`` directory,
   avoiding accidental collection of third-party tests in experiment artifacts.
 
@@ -24,6 +27,78 @@ Changed
 
 Added
 ^^^^^
+
+- Added train-only frozen command-policy diagnostics comparing deterministic and
+  sampled actions, physical reward components and camera-input sensitivity.
+
+- Added an experimental continuous command-PPO trainer for ``depth_vision``,
+  composing a frozen locomotion actor with an upper visual policy and learning
+  from physical tracking, contact and pre-reset execution feedback.
+
+- Added a frozen closed-loop joint evaluation for the learned velocity-scale
+  Student and user's locomotion policy, with passive risk monitoring and separate
+  safety, tracking, progress and execution-integrity checks.
+
+- Added a train-only same-state execution pilot for ``depth_vision``, with
+  task-local in-place state forks, exact restoration evidence and censored
+  one-state future outcomes for multiple candidate commands.
+
+- Added retrained depth/command input ablations for offline execution risk, with
+  a frozen three-run matrix and matched-validation comparison reports.
+
+- Added an opt-in expanded depth-vision outcome protocol with 36 new matched
+  training starts, per-start candidate sampling and byte-identical reuse of
+  existing validation episodes, including independent hazardous-start reporting.
+
+- Added the independent ``depth_vision`` task package and
+  ``Mjlab-Depth-Vision-Unitree-G1-3DGS`` configuration, with canonical perception,
+  outcome and offline-learning components and compatibility exports for old paths.
+
+- Added an offline command-conditioned execution-risk/tracking baseline trainer
+  with read-only bundle preflight, masked supervision, train-only normalization,
+  best/last checkpoints and per-episode validation reports.
+
+- Added independent candidate sampling and explicit validation collection for
+  execution outcomes, with a frozen matched-start protocol and post-collection
+  checks for initial state/input equality, split separation and risk coverage.
+
+- Added candidate-command execution-outcome collection for learned visual safety,
+  with pre-action camera/proprioception inputs and separate horizon/censoring masks
+  for collision, instability and tracking supervision.
+
+- Added an opt-in support-plane control for frozen locomotion response probes,
+  preserving contact parameters, visual assets and existing scene defaults for
+  matched contact-geometry comparisons.
+
+- Added frozen locomotion command-response profiles with phase-specific tracking
+  windows and explicit partial/censored results, reusing the standalone safety
+  evaluator without enabling a gate or changing controller behavior.
+
+- Added standalone closed-loop visual safety-gate evaluation against frozen
+  locomotion, recording robot-obstacle contacts, termination causes, command
+  tracking and attenuation with nominal/rule/Student references.
+
+- Added optional training-only recent-frame dropout for the offline visual safety
+  Student. It preserves older valid history and records the augmentation setting
+  in run configuration and checkpoints; validation inputs remain unchanged.
+
+- Added opt-in randomized G1 safety-data spawn offsets with bounded rejection
+  checks for ground support and initial collision geometry, plus recorded world
+  poses for trajectory-diversity review. Fixed scenario resets remain the default.
+
+- Added opt-in ``--stop-on-first-termination`` for safe-velocity vision-data
+  collection, disabling auto reset and retaining final termination diagnostics
+  separately from pre-action samples.
+
+- Added a read-only safe-velocity vision-data audit and an explicit
+  ``--require-visual-isolation`` Student training option. Missing isolation metadata
+  stays unknown; strict loading rejects invalid/nonfinite labels and inputs while
+  legacy loading remains available for historical reproduction.
+
+- Added a monitored throughput probe for frozen-locomotion 3DGS safe-velocity
+  rollouts, retaining the depth safety gate and recording tracking, interventions,
+  contacts, terminations and memory alongside sampling speed. It does not train
+  a policy or establish formal safety acceptance.
 
 - Gaussian Viser scenes offer opt-in dynamic timing capture for queue waits,
   lock waits, host scene stages and the policy/environment cycle, with raw samples

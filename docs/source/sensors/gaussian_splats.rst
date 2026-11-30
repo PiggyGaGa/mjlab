@@ -1082,6 +1082,531 @@ The equivalent explicit ``play`` command is:
 Performance notes
 -----------------
 
+Before fitting a learned safety gate, audit collected data and request strict
+visual-input isolation checks in the existing Student trainer:
+
+.. code-block:: bash
+
+    uv run scripts/tools/audit_safe_velocity_data.py \
+        --dataset /path/to/train-data --dataset /path/to/validation-data \
+        --dataset /path/to/test-data --verify-chunks --output /tmp/data-audit.json
+
+    uv run scripts/tools/train_safe_velocity_student.py \
+        --train-dataset /path/to/train-data \
+        --validation-dataset /path/to/validation-data \
+        --require-visual-isolation --output-dir /path/to/new-student-run
+
+The explicit training flag requires camera sources 3DGS/visible meshes, geometry
+groups [1,2], no collision-only camera content and isolated direct collision-ray
+supervision. It also rejects nonfinite features/labels/commands and invalid teacher
+label ranges/binary stop labels. Missing declarations stay unknown. Metadata is
+not a retrospective proof of pixels or a safety guarantee. Historical loading
+defaults remain unchanged. The auditor checks class presence, catalog splits and
+exact serialized chunk overlap; it cannot rule out all shared temporal frames.
+Keep held-out test performance out of model selection. The audit does not train
+a model or certify closed-loop safety.
+
+For a controlled missing-history robustness experiment, the offline trainer
+accepts ``--recent-frame-dropout-prob 0.1``. On selected training samples it masks
+the latest one or two frames (uniformly selected length) with depth1/validity0,
+matching the existing missing-image convention. At least one older valid pixel
+must remain outside that suffix. It does not recover missing information or
+guarantee stopping accuracy. Labels, commands, model architecture and stopping
+threshold stay unchanged. The default probability0 returns the original tensor
+without consuming random numbers. Validation/test never receive this additional
+augmentation; their existing recorded sensor corruption remains present.
+Configuration and best/last checkpoints record the training option. Training
+metrics then describe the augmented mixture; clean-input post-fit metrics and
+closed-loop safety require separate evaluation.
+
+Joint closed-loop diagnostics use a separate entry point:
+
+.. code-block:: bash
+
+    uv run scripts/benchmarks/evaluate_safe_velocity_closed_loop.py \
+        --checkpoint /path/to/frozen-locomotion.pt \
+        --student /path/to/student.pt --mode student \
+        --scenario free --seed 42 --steps 500 --device cuda:0 \
+        --output /tmp/closed-loop-free.json
+
+Modes ``nominal`` and ``rule`` omit ``--student``. All modes share the robust
+visible-only camera and deterministic scenario command/start; the rule reference
+uses the existing depth-stop adapter on these shared inputs, so it differs from
+historical P7 direct-camera reports. Student alpha continuously scales the
+nominal command without another binary-stop override. Only the command term
+in a cloned actor observation is replaced, before the frozen policy's normal
+normalization. Teacher rays and labels are absent from the control path.
+
+Reports include all-body robot/obstacle contact history, environment termination
+flags, pre-action commands versus post-action measured velocity, attenuation,
+travel and residual speed during low-alpha requests. Free nominal tracking and
+attenuation help expose unnecessary braking; obstacle nominal-tracking error
+alone is not failure. The first contact, termination, region exit or numerical
+failure ends that rollout, with partial results retained. Auto reset and warmup
+discarding are disabled. A horizon completion or zero execution errors is not a
+joint safety/tracking pass. Test scenarios require ``--allow-test-scenario``;
+initial matrices keep the original held-out test unused.
+
+To isolate the locomotion controller from the visual gate, use the response probe:
+
+.. code-block:: bash
+
+    uv run scripts/benchmarks/measure_locomotion_command_response.py \
+        --checkpoint /path/to/frozen-locomotion.pt \
+        --profile constant --command 0.2 0 0 --device cuda:0 \
+        --output /tmp/command-response.json
+
+The constant profile holds the requested body-frame twist for4seconds. The
+``brake`` profile applies forward0.5m/s for2seconds, the requested twist for3,
+then zero for2. These are experiment excitation signals, not controller rules.
+The current G1 actor's only command-dependent observation is replaced at the
+same pre-normalization boundary as the safety evaluator; the environment command
+manager retains its catalog reference. No gate is active. All transition samples
+remain in the trace. Per-phase final1second windows are marked unobserved when
+truncated, rather than reported as zero error. Full camera/scene configuration and
+contact/termination checks remain active; alpha-based gate metrics are not a stop
+criterion in this ungated probe. It measures response, not a compensation law.
+
+For a matched contact-geometry control, repeat the same command with
+``--support plane`` and a new output path. This uses the existing scene-spec hook
+to replace only the named ``ground`` axis-aligned box with an infinite plane at
+the box's top surface, retaining its contact parameters. Obstacles, robot,
+full Gaussian visual asset, camera, reset and bounds stay the same. The default
+``--support scene`` only records the support geometry. Reports retain before/after
+support parameters; original MJCF files are unchanged. This isolates support
+geometry on the current build; it does not reproduce historical training dynamics.
+
+The matched forward/reverse/lateral/yaw and moving-to-slow probes can be run with:
+
+.. code-block:: bash
+
+    bash scripts/benchmarks/run_locomotion_support_comparison.sh \
+        /path/to/frozen-locomotion.pt cuda:0
+
+This executes 18 single-world, seed-42 episodes with the same safety and censoring
+checks and no gate or training. Inspect actual three-axis response and phase
+completion in each JSON; zero execution errors are not a tracking or safety pass.
+
+Actual execution-outcome data for learned safety
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The execution collector records the state before each frozen-controller action:
+temporal depth/validity, actor proprioception with the command removed, desired
+nominal twist, and the candidate twist actually supplied to the actor. A candidate
+is held constant for one reset-free episode. Contact and physical instability
+after actions supply separate short-horizon risk labels; no front-distance or
+alpha-imitation teacher is enabled. World pose and privileged outcomes are
+diagnostic/target information, not predictor inputs.
+
+.. code-block:: bash
+
+    uv run scripts/benchmarks/collect_safe_velocity_execution_data.py \
+        --checkpoint /path/to/frozen-locomotion.pt --scenario both_open \
+        --candidate-command 0.5 0 0 --nominal-command 0.5 0 0 \
+        --horizon-s 1 --steps 300 --seed 0 --device cuda:0 \
+        --output-dir /tmp/execution-outcomes
+
+Output must be new. Each directory contains ``samples.pt`` and ``manifest.json``
+with provenance, trace, stop reason and coverage counts. Risk labels are ordered
+collision/instability and use -1 for unknown, 0 for observed event-free horizons,
+and 1 for observed events. An early event makes only its own channel positive;
+the other channel remains unknown unless the full horizon is observed. Always
+honor ``risk_mask``. Candidate/nominal tracking MAEs use ``tracking_mask`` and
+zero placeholders outside complete horizons. A stopped robot with poor command
+following is not thereby successful tracking. Reset, bounds and other early stops
+censor future outcomes; labels never cross episodes or describe unexecuted actions.
+
+The collector defaults to the train split. Randomized starts
+reuse collision/support rejection checks; ``--fixed-spawn`` is an explicit
+diagnostic option. Missing ``--candidate-command`` samples forward vx uniformly
+from [0, 0.7] using a seed-local generator. It does not imply other-direction
+coverage. The pilot runs three train scenarios with four accepted starts/candidates:
+
+.. code-block:: bash
+
+    bash scripts/benchmarks/run_execution_outcome_pilot.sh
+
+This starts collection only. Review data hashes, pose diversity, event exposure,
+tracking and censored labels before any model fitting. Perception validity does
+not prove that a candidate path is observable, and these data do not provide
+calibrated uncertainty or a general safety guarantee. The existing low-speed
+locomotion limitation remains a deferred optimization, recorded separately from
+the learned safety mainline. Existing Student models and datasets stay unchanged.
+
+Matched candidates and independent outcome validation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``--candidate-seed`` selects a separate local CPU generator; omitting it retains
+the legacy reset-seed draw. ``--candidate-vx-range MIN MAX`` sets its sampling
+range, while an explicit ``--candidate-command`` excludes these sampling options.
+Neither sampling mode advances the reset/camera random generator. Data-collection
+strata do not impose controller thresholds or change the frozen actor.
+
+The matched protocol crosses four sampled forward candidates with each start:
+36 train episodes (free/left_open/both_open, reset seeds 10--12) and 12 validation
+episodes (right_open, seeds 110--112). Four equal-width strata span [0,0.7] m/s;
+candidate seeds 1000--1003 and 2000--2003 are independent of reset seeds. Entire
+scenario/reset groups stay in one split. Validation requires the explicit
+``--allow-validation-scenario`` option; test scenarios are always rejected.
+The new bundle preserves the original datasets and does not relabel the old
+distance-teacher validation as actual-outcome supervision.
+
+.. code-block:: bash
+
+    uv run --no-sync python scripts/benchmarks/run_matched_execution_outcomes.py
+
+Add ``--dry-run`` to save the frozen ``plan.json`` and source snapshots without
+GPU collection. Each real collection uses a new output directory. Independent
+execution failures retain logs/reports and the remaining jobs continue. This
+command does not start model training. The final ``audit.json`` verifies sample
+hashes, role separation, raw labels/masks, initial physics-state equality and
+initial camera/proprioception equality within each candidate group. It also checks
+that actual initial physics states do not overlap between splits, and that both
+splits have positive/event-free risk targets and complete tracking windows.
+Failed integrity, pairing or exposure checks make ``baseline_data_ready`` false
+and return a nonzero exit status. No missing class is replaced with synthetic
+labels. Recheck a completed bundle with:
+
+.. code-block:: bash
+
+    uv run --no-sync python scripts/benchmarks/run_matched_execution_outcomes.py \
+        --audit-only /path/to/matched-outcomes-directory
+
+Matching is checked from recorded initial states and visible inputs, not inferred
+from equal seeds. Later trajectories diverge; a label for one candidate must not
+be assigned to another candidate at an unexecuted later state. These remain
+forward-only, same-scene baseline data. Passing the audit is not calibrated risk,
+cross-scene transfer or safe-control acceptance.
+
+To expand training coverage while retaining the accepted validation trajectories:
+
+.. code-block:: bash
+
+    uv run --no-sync python scripts/benchmarks/run_matched_execution_outcomes.py \
+        --protocol expanded-v2 \
+        --reference-bundle artifacts/p10-safety-data/matched-outcomes-8paxog2s
+
+This opt-in protocol freezes 144 new train episodes: the three existing train
+scenarios crossed with reset seeds 20--31 and four forward-speed strata. Each
+scenario/reset group gets independent candidate seeds (3000--3143), avoiding
+reuse of only four speeds across all starts. Spawn bounds and frozen locomotion
+behavior are unchanged. The 12 reference validation episodes are copied with
+byte-identical manifests/samples and are never recollected. The reference must
+remain available and pass read-only re-audit; its plan hash and validation file
+hashes are bound into the new plan. Checkpoint, device, scene, camera and build
+identities must remain compatible. Incompatible runs fail rather than silently
+changing the protocol. Test scenarios remain excluded.
+
+Add ``--dry-run`` for reference preflight and plan/source snapshots only. The
+final audit also reports unique actual initial physics states with hazardous
+outcomes, separately for each split/channel. Expansion readiness requires more
+unique training starts and more hazardous training starts per risk channel than
+the reference. A larger episode count does not
+guarantee new hazards or acceptance of a learned controller. Review these counts,
+pairing, split isolation and unknown windows before starting another fit. This
+command collects data only; the original baseline protocol remains the default.
+
+Offline execution-risk and tracking baseline training
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Joint closed-loop safety and tracking
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The current mainline prioritizes joint closed-loop acceptance; candidate ranking
+and new branch-state collection are deferred. The frozen stage1 command is:
+
+.. code-block:: bash
+
+    uv run --no-sync python scripts/benchmarks/run_depth_vision_joint.py
+
+This runs nominal and the existing learned Student-v2 velocity scaler with the
+user's ``model_29999`` actor, in free/left_open/both_open/right_open at seed42 for
+500 control steps each. Student weights are fixed to their offline-selected best;
+the full-input risk model is a separately identified passive monitor. Its cloned
+inputs and outputs cannot alter commands. No score threshold becomes a runtime
+gate, and changing future commands do not constitute held-candidate prediction
+accuracy evidence. There is no new training or held-out test access.
+
+The plan freezes sources/checkpoints and engineering criteria before rollout:
+Student zero contacts/instability, finite complete horizon, issued-command MAE
+limits[0.10,0.10,0.20] for vx/vy/wz (m/s,m/s,rad/s), plus free-space mean alpha
+and displacement retention of at least0.90 relative to a healthy nominal free
+baseline. These checks do not change controller outputs. Desired-command error
+is also reported; intended braking can increase that error while tracking the
+issued command. Zero contacts with unexplained stalling does not pass progress
+and issued-tracking checks. Low-speed response remains visible without fitted
+compensation or reopening locomotion optimization.
+
+Each run preserves early stops/exposure and risk-monitor traces. The matrix audit
+checks actor/model roles, source/data identities, camera geometry, actual command
+scaling, monitor alignment and recomputed trace metrics. ``acceptance.json`` and
+``summary.csv`` separate execution integrity from the joint verdict. A nominal
+obstacle contact is a comparison result, not an execution error; a zero process
+exit does not mean acceptance. The scope is a same-scene single-seed stage1,
+not transfer, calibration or independent safety certification.
+
+Learning commands with a frozen executor
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An experimental upper-policy trainer learns a continuous scale of the original
+nominal twist from real simulation transitions:
+
+.. code-block:: bash
+
+    uv run --no-sync python scripts/benchmarks/train_depth_vision_command.py
+
+It reuses upstream PPO and the task's temporal visual actor/asymmetric critic.
+Only the upper actor and critic are optimized; the user's locomotion actor and
+its normalization buffers remain frozen. One policy logit passes through sigmoid
+to scale all three command coordinates. There is no candidate ranking, speed
+cutoff or risk-score gate. The policy can brake along the requested twist, but
+cannot choose a new steering direction.
+
+The reward combines inherited nominal tracking and health terms with obstacle
+contact and measured-versus-issued velocity costs. The execution cost is computed
+after physics and before automatic resets. Training samples only the reviewed
+free/left_open/both_open train spawn poses on the same physical asset; this is
+not broad randomized-pose coverage or transfer validation.
+
+The default pilot fixes 100 PPO updates, three worlds and seed0. It then evaluates
+the final checkpoint, without validation-based iteration selection, against the
+same closed-loop joint criteria in four scenarios. ``plan.json`` records the
+protocol and source hashes, ``command_policy.pt`` carries the one-action control
+contract, and ``status.json`` separates training completion from joint acceptance.
+``--preflight-only`` prepares the plan without training. ``--skip-evaluation``
+only runs training. These experimental one-action checkpoints belong to the
+composed trainer and must not be passed to the registered 29-action task's play
+command. Existing task IDs and generic play remain unchanged.
+
+To evaluate an already saved final checkpoint without optimizer updates, use
+``--evaluate-checkpoint /path/to/command_policy.pt``. This creates a separate
+evaluation directory referencing the original training plan and checkpoint hash;
+it preserves an interrupted run's status and does not select another iteration.
+
+``diagnose_depth_vision_command.py --checkpoint /path/to/command_policy.pt``
+compares deterministic and original stochastic actions on train-only poses at
+seed0, recording physical rewards and camera-input sensitivity without fitting.
+Input zeroing/history reversal can be out of distribution; those probes do not
+establish visual benefit or counterfactual safety. Independent rollouts can
+diverge and are not paired physical states. Training now writes
+``training-complete.json`` before final evaluation, preserving frozen-state checks
+and spawn counts even if evaluation subsequently fails.
+
+Same-state command execution pilot
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The branch pilot addresses the difference between matched reset states and
+divergent later trajectories. It executes one common prefix per group, saves
+mutable executor state, restores it in place and executes each candidate from
+that shared state:
+
+.. code-block:: bash
+
+    uv run --no-sync python scripts/benchmarks/run_branched_execution_pilot.py
+
+The initial pilot fixes train-only left_open/both_open, reset40, anchors50/150
+control steps, four independently sampled forward-speed strata and a50-step
+horizon. Sampling is frozen before seeing outcomes; it does not guarantee
+safe/hazard contrasts. All anchors from a scenario/reset belong to the same data
+role. No validation or test data is collected or selected here.
+
+Repeated GPU prefixes from the same seed were tested and rejected because their
+states were not bit-identical. The supported fork copies raw Warp arrays and
+mutable Python/Torch runtime buffers, including rebound observation/history state,
+and restores RNG before every candidate. Warp array memory addresses are retained
+for CUDA graphs. This is limited to the fixed one-world stateless G1 MLP profile,
+delay-free builtin position actuators and no interval model randomization; it is
+not a generic simulator checkpoint API. Static model/config/scene/native handles
+remain shared. Generic play, native viewer and upstream simulation code are unchanged.
+
+Before each branch, exact physics integration inputs, visible input, observation
+history/delay/corruption memory, action/contact buffers and RNG signatures must
+match the original fork. No tolerance or rounding is used. One initial camera/
+proprioception/nominal/candidate sample is paired with actual future outcomes;
+later branch frames do not become matched counterfactual samples. Prefix stops
+produce unavailable groups; early branch exits retain censored unknown labels.
+
+The runner writes source/plan snapshots and per-branch evidence, traces and samples
+to a fresh ``branched-pilot-*`` directory. ``--dry-run`` freezes only the plan;
+``--audit-only DIR`` verifies saved evidence and targets. ``collection_proof_passed``
+checks restoration/integrity and reachable matched groups. Actual safe/hazard
+contrasts are reported separately; proof success alone does not establish enough
+conditional training coverage. The schema is distinct from earlier outcome data
+and is rejected by the existing risk trainer. No model fitting or runtime safety
+acceptance follows from this pilot.
+
+Retrained input ablations
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+The independent matrix runner compares full input with removed depth features
+and removed candidate-command coordinates:
+
+.. code-block:: bash
+
+    uv run --no-sync python scripts/benchmarks/run_execution_risk_ablations.py \
+        --bundle artifacts/p10-safety-data/expanded-outcomes-paw6vgnh
+
+All three models are freshly initialized with seed0 and use the same architecture,
+30 epochs, batch32, AdamW lr3e-4/wd1e-4, masked losses, train-only normalization,
+minimum validation risk-NLL selection and fixed diagnostic threshold0.5. The full
+reference is retrained under the current implementation. ``no_depth`` zeros the
+visual features and skips the encoder forward pass; its encoder parameters remain
+in the checkpoint but receive no gradient. ``no_candidate`` zeros the three
+candidate coordinates after normalization. These masks apply throughout training
+and evaluation, so this is distinct from out-of-distribution perturbation of a
+previously trained predictor. Effective active capacity and compute can differ
+when an input branch is inactive; this is an input-availability diagnostic.
+
+Add ``--dry-run`` to freeze the matrix plan/source identities and run CPU data
+preflight without constructing a model. Every real matrix also preflights first.
+The plan, recipe and source identities are checked before each run. Output goes to
+a fresh ``execution-risk-ablations-*`` directory. Independent training failures
+retain logs and allow the remaining variants to run; failed matrices produce no
+new combined report. Successful runs create ``comparison.json`` and
+``comparison.csv`` after a fresh raw-data audit, strict selected-checkpoint reload
+and exact validation record/target checks. The report recomputes metrics from
+archived predictions; it does not perform new inference. To repeat the comparison:
+
+.. code-block:: bash
+
+    uv run --no-sync python scripts/benchmarks/run_execution_risk_ablations.py \
+        --summarize-only /path/to/execution-risk-ablations-directory
+
+Individual runs also accept ``train_execution_risk.py --input-ablation`` with
+``full`` (default), ``no_depth`` or ``no_candidate``. Full model configuration and
+state keys retain legacy compatibility; non-full checkpoints record the ablation
+in their model configuration. No model checkpoint is installed in runtime control.
+One seed and the existing small validation set cannot establish stable gains,
+calibration, candidate-ranking correctness or cross-scene transfer. Such claims
+need subsequent independent evidence, not retuned validation thresholds.
+
+Baseline training
+^^^^^^^^^^^^^^^^^
+
+These components now belong to ``mjlab.tasks.depth_vision``. G1 environment and
+runner configuration lives under ``depth_vision/config/g1``; robust depth
+observations live in ``depth_vision/mdp``. Risk/outcome/Student implementations have
+moved into this package while old Python paths re-export the same objects.
+
+The registered ``Mjlab-Depth-Vision-Unitree-G1-3DGS`` environment is discoverable
+with ``uv run list-envs --keyword Depth-Vision``. Its temporal visual actor and
+asymmetric critic reuse existing velocity/CNN components, with nominal tracking
+and contact costs. It has no distance-rule tracking target or default risk gate.
+The separate task-owned frozen-executor factory preserves the existing collection
+and evaluation settings. Original velocity tasks, CLI commands and checkpoint
+state keys remain supported; a visual actor still requires a compatible policy
+checkpoint. Creating this task does not make the failed risk baseline safe.
+
+The independent outcome model uses the upstream ``SpatialSoftmaxCNN`` with three
+convolution/LayerNorm/ELU stages, then a small MLP over visual features, normalized
+proprioception and nominal/candidate twists. Temporal camera frames are stacked
+as channels. It predicts two risk logits and six nonnegative tracking-MAE values:
+candidate/nominal x vx/vy/wz. It does not predict a velocity correction or execute
+commands. The old distance-teacher Student and locomotion policy remain separate.
+
+.. code-block:: bash
+
+    uv run --no-sync python scripts/benchmarks/train_execution_risk.py \
+        --bundle artifacts/p10-safety-data/matched-outcomes-8paxog2s \
+        --device cuda:0
+
+Before fitting, the trainer rechecks actual data integrity, pairing, split
+separation and exposure without overwriting the input audit or dataset. Use
+``--preflight-only --device cpu`` to save only preflight/config/source records;
+this creates no model, optimizer or validation predictions. The reader maps CPU
+episode files and transfers batches to the device. It never splits trajectories
+or moves the full camera dataset to GPU. An existing output directory is rejected.
+
+Defaults are 30 epochs, batch32, AdamW learning rate3e-4/weight decay1e-4, seed0,
+and gradient-norm limit1. Predictor vector normalization uses only supervised
+training inputs, with population standard deviation floored at1e-3. Unknown risk
+labels and incomplete tracking windows are masked. Samples with no valid target
+are excluded from optimization, but remain counted in data provenance and
+validation exposure. No class reweighting, augmentation or validation resampling
+is applied. The fixed loss is plain masked BCE plus masked Smooth-L1 with equal
+weights. Tracking components retain their physical units; the loss is an initial
+baseline, not a physically optimized multi-objective cost.
+
+``best.pt`` selects the minimum validation masked risk NLL; exact ties retain the
+earliest epoch. ``last.pt`` is the final completed epoch. Validation JSON/PT files
+retain logits/probabilities, tracking predictions, label masks and per-episode
+metrics. Reported risk metrics include known/unknown counts, NLL, Brier, misses
+and false alarms at diagnostic threshold0.5. Empty denominators remain unknown,
+not zero error. Threshold0.5 does not enable a runtime stop rule. Constant train-
+prior/mean predictors are evaluated as references, using only train-derived
+statistics. No probability calibration is fitted or implied by the sigmoid scores.
+
+Results use a fresh ``execution-risk-baseline-*`` directory with config, data/source
+hashes, preflight, metrics, best/last checkpoints and validation reports. The model
+type/version and normalization buffers are saved in checkpoints; weights-only
+loading remains supported. ``status.json`` distinguishes preflight, active fitting,
+completed epochs and errors. Data-file/manifest/plan identities are rechecked after
+fitting. Formal training here starts no simulator, test inference, runtime gate or
+new locomotion optimization. A good offline score still requires later visual-
+dependence and closed-loop safety/tracking evaluation before deployment.
+
+For collection without repeated reset episodes, pass
+``--stop-on-first-termination`` to
+``scripts/tools/collect_safe_velocity_vision_data.py``. It disables auto reset and
+ends collection when any world terminates. Chunks contain pre-action samples;
+the final terminal transition is recorded separately in manifest metadata.
+``executed_control_steps`` counts actions, while ``steps`` counts sampled batches;
+a stop-label quota can end collection before the last sampled action executes.
+The manifest records the stop reason, termination causes and collector script
+hash. Without this option, existing auto-reset behavior remains available.
+Different seeds on the same scene do not establish unseen-map generalization.
+
+To vary actual approaches, the collector also supports ``--randomize-spawn``
+with ``--spawn-x-range -0.6 0.6``, ``--spawn-y-range -0.4 0.4`` and
+``--spawn-yaw-range-deg -60 60``. These defaults describe offsets in the selected
+scene spawn frame, not absolute world coordinates. This option requires a train
+scenario, one world and ``--stop-on-first-termination``. It reuses the existing
+uniform root reset event and retries up to ``--spawn-max-attempts`` (default32).
+The actual reset state must lie inside the scenario region, pass CPU checks for
+robot/environment penetration and a 2cm obstacle margin, and have named ground
+under five probes around each foot site. The support probes are a local geometric
+check, not a guarantee of stable standing or collision-free motion. Checks use
+an isolated CPU model copy; camera geometry and simulation groups are unchanged.
+An exhausted retry budget fails explicitly before sample collection. The G1 pilot
+expects the existing ``ground`` geom and left/right foot sites; this is not a
+general terrain-spawn planner.
+
+Randomized manifests record accepted root pose, rejection counts, initial teacher
+labels and validator source hash; chunks additionally contain ``root_pose_w``
+for each sample. A rollout leaving the allowed root region ends before sampling
+the out-of-region state, with reason ``outside_allowed_region``. This collection
+boundary is separate from environment termination flags. No automatic training
+is started, and original validation/test inputs should remain fixed. Distinct
+poses within one map are not independent-map generalization.
+
+For task-specific rollout resources, use the frozen locomotion checkpoint with
+the existing Depth-Stop gate rather than an untrained generic actor:
+
+.. code-block:: bash
+
+    uv run scripts/benchmarks/measure_safe_velocity_throughput.py \
+        --checkpoint /path/to/frozen-locomotion.pt \
+        --scenario free --num-envs 1 --device cuda:0 \
+        --steps 500 --warmup-steps 50 --repeats 3 \
+        --output /tmp/safe-velocity-throughput.json
+
+The probe uses the frozen apartment scenario configuration, full configured
+Gaussians and task-default depth resolution/history. It measures policy, depth
+safety gate and environment cycles with diagnostics included. Auto reset is
+disabled; the first termination, nonfinite state or overflow ends the repetition
+and marks the report failed, preserving partial results. No optimizer update is
+performed. Base-obstacle contact and intervention counts plus safe/nominal command
+tracking errors are retained per world. Tracking compares the command used for
+an action with velocity after that step; it is not a zero-lag safety criterion.
+Nonfinite tracking samples are excluded and their count/failure bit is recorded.
+
+Peak allocated/reserved memory refers to PyTorch; total-device used memory is
+sampled before/after each repetition and is not a device-wide peak. Runner storage
+is initialized but PPO optimizer/update peaks are not measured. These results
+support parallel sampling choices, not maximum training capacity or formal safety
+acceptance. This experiment does not alter the closed rule-based safety evaluation
+or use collision truth as policy input.
+
 Reference-motion ghosts compute only forward kinematics and reuse the resulting
 body quaternions. This avoids running contacts/dynamics solely for visualization
 and converting each body rotation matrix again. Ghost geometry, poses, colors and
